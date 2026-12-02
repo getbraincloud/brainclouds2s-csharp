@@ -345,6 +345,9 @@ namespace s2sTest
             var gfv3 = ctx.GlobalFileV3;
             string fileId = "", treeId = "";
             int fileVersion = 1;
+            // Unique per run so parallel runs on the same app don't collide.
+            string folder = "ut_" + Guid.NewGuid().ToString("N").Substring(0, 12);
+            string renamed = folder + "_renamed";
 
             Test("GlobalFileV3.GetGlobalFileList", () =>
             {
@@ -356,7 +359,7 @@ namespace s2sTest
             Test("GlobalFileV3.LookupFolder", () => ExpectOk(Wait(ctx, cb => gfv3.SysLookupFolder("s2s_test_folder", cb))));
             Test("GlobalFileV3.CreateFolder", () =>
             {
-                var r = Wait(ctx, cb => gfv3.SysCreateFolder("s2s_test_folder", -1, "s2s_test_folder_2", "S2S integration test folder", false, cb));
+                var r = Wait(ctx, cb => gfv3.SysCreateFolder("s2s_test_folder", -1, folder, "S2S integration test folder", false, cb));
                 ExpectOk(r);
                 treeId = (string)Data(r)["createdTreeId"];
             });
@@ -370,15 +373,25 @@ namespace s2sTest
                 fileVersion = (int)details["version"];
             });
             Test("GlobalFileV3.GetFileInfo", () => ExpectOk(Wait(ctx, cb => gfv3.SysGetFileInfo(fileId, cb))));
-            Test("GlobalFileV3.GetFileInfoSimple", () => ExpectOk(Wait(ctx, cb => gfv3.SysGetFileInfoSimple("s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt", cb))));
-            Test("GlobalFileV3.CheckFilenameExists", () => ExpectOk(Wait(ctx, cb => gfv3.SysCheckFilenameExists("s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt", cb))));
-            Test("GlobalFileV3.CheckFullpathFilenameExists", () => ExpectOk(Wait(ctx, cb => gfv3.SysCheckFullpathFilenameExists("s2s_test_folder/s2s_test_folder_2/s2s_test_file.txt", cb))));
+            Test("GlobalFileV3.GetFileInfoSimple", () => ExpectOk(Wait(ctx, cb => gfv3.SysGetFileInfoSimple("s2s_test_folder/" + folder, "s2s_test_file.txt", cb))));
+            Test("GlobalFileV3.CheckFilenameExists", () => ExpectOk(Wait(ctx, cb => gfv3.SysCheckFilenameExists("s2s_test_folder/" + folder, "s2s_test_file.txt", cb))));
+            Test("GlobalFileV3.CheckFullpathFilenameExists", () => ExpectOk(Wait(ctx, cb => gfv3.SysCheckFullpathFilenameExists("s2s_test_folder/" + folder + "/s2s_test_file.txt", cb))));
             Test("GlobalFileV3.GetGlobalCDNUrl", () => ExpectOk(Wait(ctx, cb => gfv3.SysGetGlobalCDNUrl(fileId, cb))));
             Test("GlobalFileV3.CopyGlobalFile", () => ExpectOk(Wait(ctx, cb => gfv3.SysCopyGlobalFile(fileId, fileVersion, treeId, -1, "s2s_file_copy.txt", true, cb))));
             Test("GlobalFileV3.MoveGlobalFile", () => ExpectOk(Wait(ctx, cb => gfv3.SysMoveGlobalFile(fileId, fileVersion, treeId, -1, "s2s_file_moved.txt", true, cb))));
-            Test("GlobalFileV3.RenameFolder", () => ExpectOk(Wait(ctx, cb => gfv3.SysRenameFolder(treeId, -1, "s2s_test_folder_renamed", cb))));
-            Test("GlobalFileV3.DeleteGlobalFiles", () => ExpectOk(Wait(ctx, cb => gfv3.SysDeleteGlobalFiles(treeId, "s2s_test_folder/s2s_test_folder_renamed", -1, true, cb))));
-            Test("GlobalFileV3.DeleteFolder", () => ExpectOk(Wait(ctx, cb => gfv3.SysDeleteFolder(treeId, "s2s_test_folder/s2s_test_folder_renamed", -1, true, cb))));
+            Test("GlobalFileV3.RenameFolder", () => ExpectOk(Wait(ctx, cb => gfv3.SysRenameFolder(treeId, -1, renamed, cb))));
+            Test("GlobalFileV3.DeleteGlobalFiles", () => ExpectOk(Wait(ctx, cb => gfv3.SysDeleteGlobalFiles(treeId, "s2s_test_folder/" + renamed, -1, true, cb))));
+            Test("GlobalFileV3.DeleteFolder", () => ExpectOk(Wait(ctx, cb => gfv3.SysDeleteFolder(treeId, "s2s_test_folder/" + renamed, -1, true, cb))));
+
+            // Not a test: removes this run's folder if a case failed before DeleteFolder.
+            foreach (var name in new[] { folder, renamed })
+            {
+                string path = "s2s_test_folder/" + name;
+                var found = Wait(ctx, cb => gfv3.SysLookupFolder(path, cb));
+                if (Status(found) != 200) continue;
+                var id = Data(found).TryGetValue("treeId", out var t) ? t as string : null;
+                if (!string.IsNullOrEmpty(id)) Wait(ctx, cb => gfv3.SysDeleteFolder(id, path, -1, true, cb));
+            }
         }
 
         // Fakes the server through TransportHook: auth hands out s1, s2, ...; requests expire while ExpiriesLeft > 0.

@@ -13,6 +13,9 @@ public class TestGlobalFileV3 : TestFixtureBase
     private static string _gfv3FolderTreeId = "";
     private static string _gfv3FileId = "";
     private static int _gfv3FileVersion = 1;
+    // Unique per run so parallel runs on the same app don't collide.
+    private static readonly string Folder = "ut_" + Guid.NewGuid().ToString("N").Substring(0, 12);
+    private static readonly string Renamed = Folder + "_renamed";
 
     // Shared simple callback: increments successCount and signals done.
     void OnSuccess(string response)
@@ -64,7 +67,7 @@ public class TestGlobalFileV3 : TestFixtureBase
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         _tc.context.GlobalFileV3.SysCreateFolder(
-            "s2s_test_folder", -1, "s2s_test_folder_2",
+            "s2s_test_folder", -1, Folder,
             "S2S integration test folder", false, OnCreateFolderCallback);
         yield return _tc.StartCoroutine(_tc.Run());
         LogResults("SysCreateFolder failed", _tc.successCount == 2);
@@ -142,7 +145,7 @@ public class TestGlobalFileV3 : TestFixtureBase
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         _tc.context.GlobalFileV3.SysGetFileInfoSimple(
-            "s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt", OnSuccess);
+            "s2s_test_folder/" + Folder, "s2s_test_file.txt", OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         LogResults("SysGetFileInfoSimple failed", _tc.successCount == 2);
     }
@@ -156,7 +159,7 @@ public class TestGlobalFileV3 : TestFixtureBase
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         _tc.context.GlobalFileV3.SysCheckFilenameExists(
-            "s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt", OnSuccess);
+            "s2s_test_folder/" + Folder, "s2s_test_file.txt", OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         LogResults("SysCheckFilenameExists failed", _tc.successCount == 2);
     }
@@ -170,7 +173,7 @@ public class TestGlobalFileV3 : TestFixtureBase
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         _tc.context.GlobalFileV3.SysCheckFullpathFilenameExists(
-            "s2s_test_folder/s2s_test_folder_2/s2s_test_file.txt", OnSuccess);
+            "s2s_test_folder/" + Folder + "/s2s_test_file.txt", OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         LogResults("SysCheckFullpathFilenameExists failed", _tc.successCount == 2);
     }
@@ -227,7 +230,7 @@ public class TestGlobalFileV3 : TestFixtureBase
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         _tc.context.GlobalFileV3.SysRenameFolder(
-            _gfv3FolderTreeId, -1, "s2s_test_folder_renamed", OnSuccess);
+            _gfv3FolderTreeId, -1, Renamed, OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         LogResults("SysRenameFolder failed", _tc.successCount == 2);
     }
@@ -241,7 +244,7 @@ public class TestGlobalFileV3 : TestFixtureBase
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         _tc.context.GlobalFileV3.SysDeleteGlobalFiles(
-            _gfv3FolderTreeId, "s2s_test_folder/s2s_test_folder_renamed", -1, true, OnSuccess);
+            _gfv3FolderTreeId, "s2s_test_folder/" + Renamed, -1, true, OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         LogResults("SysDeleteGlobalFiles failed", _tc.successCount == 2);
     }
@@ -255,8 +258,21 @@ public class TestGlobalFileV3 : TestFixtureBase
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         _tc.context.GlobalFileV3.SysDeleteFolder(
-            _gfv3FolderTreeId, "s2s_test_folder/s2s_test_folder_renamed", -1, true, OnSuccess);
+            _gfv3FolderTreeId, "s2s_test_folder/" + Renamed, -1, true, OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
-        LogResults("SysDeleteFolder failed", _tc.successCount == 2);
+        bool deleted = _tc.successCount == 2;
+
+        // Removes this run's folder if an earlier case failed.
+        var gfv3 = _tc.context.GlobalFileV3;
+        foreach (var name in new[] { Folder, Renamed })
+        {
+            string path = "s2s_test_folder/" + name;
+            yield return _tc.StartCoroutine(Send(_tc.context, cb => gfv3.SysLookupFolder(path, cb)));
+            if (Status(Last) != 200) continue;
+            var id = Data(Last).TryGetValue("treeId", out var t) ? t as string : null;
+            if (!string.IsNullOrEmpty(id))
+                yield return _tc.StartCoroutine(Send(_tc.context, cb => gfv3.SysDeleteFolder(id, path, -1, true, cb)));
+        }
+        LogResults("SysDeleteFolder failed", deleted);
     }
 }
