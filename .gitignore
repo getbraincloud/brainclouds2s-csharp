@@ -74,3 +74,5 @@ crashlytics-build.properties
 unityS2STest/s2sTest/ids.txt
 s2sTest/s2sTest/ids.txt
 
+# bccm test output
+test-results.xml

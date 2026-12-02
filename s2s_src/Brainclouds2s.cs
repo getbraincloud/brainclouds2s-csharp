@@ -30,6 +30,9 @@ public class BrainCloudS2S
     private static string VERSION = "6.1.0";
     private static int NO_PACKET_EXPECTED = -1;
     private static int SERVER_SESSION_EXPIRED = 40365;
+    private static int MAX_SESSION_RETRIES = 3;
+    private static int CLIENT_NETWORK_ERROR = 900;
+    private static int NETWORK_ERROR_REASON = 90001;
     private static string DEFAULT_S2S_URL = "https://api.braincloudservers.com/s2sdispatcher";
     public string ServerURL
     {
@@ -71,7 +74,16 @@ public class BrainCloudS2S
         Disconnected
     }
 
-    private static readonly string[] _sensitiveKeys = { "secretKey", "serverSecret", "ApiKey", "secret", "token", "X-RTT-SECRET" };
+    /**
+     * Test seam: receives each outgoing packet and returns the response body to process
+     * in place of the network. Return null to send the packet for real.
+     */
+    public Func<string, string> TransportHook
+    {
+        get; set;
+    }
+
+    private static readonly string[] _sensitiveKeys = { "secretKey", "serverSecret", "ApiKey", "secret", "token", "X-RTT-SECRET", "sessionId" };
     private bool _showSecretLogs = false;
 
     private long _packetId = 0;
@@ -85,6 +97,10 @@ public class BrainCloudS2S
     private Brainclouds2sRttComms _rttComms;
     public delegate void S2SCallback(string responseString);
     S2SRequest activeRequest;
+    private bool _inFlight = false;
+    private string _pendingResponse = null;
+    private int _sessionRetryCount = 0;
+    private bool _activeHadSession = false;
 
     public struct S2SRequest
     {
@@ -96,6 +112,8 @@ public class BrainCloudS2S
 #endif
         public string requestData;
         public S2SCallback callback;
+        public bool isAuth;
+        public bool isReauth;
     }
 
     /**
@@ -131,6 +149,9 @@ public class BrainCloudS2S
         _autoAuth = autoAuth;
         SessionId = null;
         activeRequest.request = null;
+        _inFlight = false;
+        _pendingResponse = null;
+        _sessionRetryCount = 0;
         _heartbeatTimer = TimeSpan.FromSeconds(_heartbeatSeconds);
 
         if (_rttComms == null)
@@ -141,7 +162,7 @@ public class BrainCloudS2S
         GlobalFileV3 = new BrainCloudS2SGlobalFileV3(this);
         GlobalFileV3.Init(serverUrl);
 
-        LogString($"Initialized S2S AppId:{appId} ServerName:{serverName} ServerSecret:{serverSecret} ServerUrl:{serverUrl} UploadUrl:{GlobalFileV3.UploadURL}");
+        LogString($"Initialized S2S {{\"appId\":\"{appId}\",\"serverName\":\"{serverName}\",\"serverSecret\":\"{serverSecret}\",\"serverUrl\":\"{serverUrl}\",\"uploadUrl\":\"{GlobalFileV3.UploadURL}\"}}");
     }
 
     /**
@@ -162,12 +183,12 @@ public class BrainCloudS2S
     {
         if (_autoAuth == true)
         {
-            if (!(_state == State.Authenticated) && _packetId == 0) //this is an authentication request no matter what
+            if (_state == State.Disconnected) // only one auth in flight
             {
                 Authenticate();
             }
         }
-        if (!(_state == State.Authenticated)) // these are the requests that have been made that are awaiting authentication. We NEED to store the request so we can properly call this function back for additional requests that are made after authenitcation.
+        if (_state == State.Authenticating) // held until the auth result
         {
             S2SRequest nonAuthRequest = new S2SRequest();
             nonAuthRequest.requestData = jsonRequestData;
@@ -177,6 +198,7 @@ public class BrainCloudS2S
         }
         else
         {
+            // a manual context that hasn't authenticated sends without a session, so the server fails it
             QueueRequest(jsonRequestData, callback);
         }
     }
@@ -189,57 +211,29 @@ public class BrainCloudS2S
     */
     public void Request(Dictionary<string, object> jsonRequestData, S2SCallback callback)
     {
-        string jsonRequestDataString = JsonWriter.Serialize(jsonRequestData);
-        if (_autoAuth == true)
-        {
-            if (!(_state == State.Authenticated) && _packetId == 0) //this is an authentication request no matter what
-            {
-                Authenticate();
-            }
-        }
-        if (!(_state == State.Authenticated)) // these are the requests that have been made that are awaiting authentication. We NEED to store the request so we can properly call this function back for additional requests that are made after authenitcation.
-        {
-            S2SRequest nonAuthRequest = new S2SRequest();
-            nonAuthRequest.requestData = jsonRequestDataString;
-            nonAuthRequest.callback = callback;
+        Request(JsonWriter.Serialize(jsonRequestData), callback);
+    }
 
-            _waitingForAuthRequestQueue.Add(nonAuthRequest);
+    // Requests are sent one at a time from the head of the queue by RunCallbacks.
+    public void QueueRequest(string jsonRequestData, S2SCallback callback)
+    {
+        S2SRequest req = new S2SRequest();
+        req.requestData = jsonRequestData;
+        req.callback = callback;
+        QueueRequest(req, false);
+    }
+
+    private void QueueRequest(S2SRequest req, bool atHead)
+    {
+        LogString("[S2S] Queuing request: " + req.requestData);
+        if (atHead)
+        {
+            _requestQueue.Insert(0, req);
         }
         else
         {
-            QueueRequest(jsonRequestDataString, callback);
+            _requestQueue.Add(req);
         }
-    }
-
-    public void QueueRequest(string jsonRequestData, S2SCallback callback)
-    {
-        LogString("[S2S] Queuing request: " + jsonRequestData);
-#if DOT_NET
-        //create new request
-        HttpWebRequest httpRequest = (HttpWebRequest)WebRequest.Create(ServerURL);
-
-        //customize request
-        httpRequest.Method = "POST";
-        httpRequest.ContentType = "application/json; charset=utf-8";
-#endif
-#if USE_WEB_REQUEST
-
-        //create new request
-        UnityWebRequest httpRequest = UnityWebRequest.Post(ServerURL, new Dictionary<string, string>());
-
-        //customize request
-        httpRequest.SetRequestHeader("Content-Type", "application/json; charset=utf-8");
-#endif
-        //store request info
-        S2SRequest req = new S2SRequest();
-        req.request = httpRequest;
-        req.requestData = jsonRequestData;
-        req.callback = callback;
-
-        //add to requestqueue
-        _requestQueue.Add(req);
-
-        SendData(req.request, req.requestData);
     }
 
     private string CreatePacket(string packetData)
@@ -263,33 +257,179 @@ public class BrainCloudS2S
 
         return packetDataString;
     }
+    // Packs the head of the queue with the current session and sends it.
+    private void SendActiveRequest()
+    {
+        activeRequest = (S2SRequest)_requestQueue[0];
+        if (activeRequest.isAuth)
+        {
+            _packetId = 0;
+        }
+        _activeHadSession = !string.IsNullOrEmpty(SessionId);
+        string packet = CreatePacket(activeRequest.requestData);
+        _inFlight = true;
+
+        LogString("Sending Request: " + packet + " to url " + ServerURL);
+
+        try
+        {
+            if (TransportHook != null)
+            {
+                _pendingResponse = TransportHook(packet);
+                if (_pendingResponse != null) return;
+            }
+
+            byte[] byteArray = Encoding.UTF8.GetBytes(packet);
 #if DOT_NET
-    private void SendData(HttpWebRequest request, string dataPacket)
-    {
-        string packet = CreatePacket(dataPacket);                   //create data packet of the data with packetId info
-
-        byte[] byteArray = Encoding.UTF8.GetBytes(packet);          //convert data packet to byte[]
-
-        Stream requestStream = request.GetRequestStream();          //gets a stream to send dataPacket for request
-        requestStream.Write(byteArray, 0, byteArray.Length);        //writes dataPacket to stream and sends data with request.
-        request.ContentLength = byteArray.Length;
-    }
+            HttpWebRequest httpRequest = (HttpWebRequest)WebRequest.Create(ServerURL);
+            httpRequest.Method = "POST";
+            httpRequest.ContentType = "application/json; charset=utf-8";
+            httpRequest.ContentLength = byteArray.Length;
+            activeRequest.request = httpRequest;
+            using (Stream requestStream = httpRequest.GetRequestStream())
+            {
+                requestStream.Write(byteArray, 0, byteArray.Length);
+            }
 #endif
-
 #if USE_WEB_REQUEST
-    private void SendData(UnityWebRequest request, string dataPacket)
-    {
-        string packet = CreatePacket(dataPacket);                   //create data packet of the data with packetId info
-
-        LogString("Sending Request: " + packet + " to url " + request.url);
-
-        byte[] byteArray = Encoding.UTF8.GetBytes(packet);          //convert data packet to byte[]
-        request.uploadHandler = new UploadHandlerRaw(byteArray);    //prepare data
-
-        request.SendWebRequest();
-    }
+            UnityWebRequest httpRequest = UnityWebRequest.Post(ServerURL, new Dictionary<string, string>());
+            httpRequest.SetRequestHeader("Content-Type", "application/json; charset=utf-8");
+            httpRequest.uploadHandler = new UploadHandlerRaw(byteArray);
+            activeRequest.request = httpRequest;
+            httpRequest.SendWebRequest();
 #endif
+        }
+        catch (Exception e)
+        {
+            _pendingResponse = NetworkError(e.Message);
+        }
+    }
 
+    // Returns the active request's response body once it has one, else null.
+    private string PollActiveResponse()
+    {
+        if (_pendingResponse != null)
+        {
+            string pending = _pendingResponse;
+            _pendingResponse = null;
+            return pending;
+        }
+#if DOT_NET
+        HttpWebResponse response;
+        try
+        {
+            response = (HttpWebResponse)activeRequest.request.GetResponse();
+        }
+        catch (WebException e) when (e.Response != null)
+        {
+            response = (HttpWebResponse)e.Response; // 4xx/5xx still carry a JSON body, e.g. packet-level 40365
+        }
+        catch (Exception e)
+        {
+            return NetworkError(e.Message);
+        }
+        using (response)
+        {
+            string body = ReadResponseBody(response);
+            return string.IsNullOrEmpty(body) ? NetworkError("HTTP " + (int)response.StatusCode) : body;
+        }
+#endif
+#if USE_WEB_REQUEST
+        UnityWebRequest request = activeRequest.request;
+        if (!request.isDone) return null;
+        string body = request.downloadHandler != null ? request.downloadHandler.text : null;
+        if (string.IsNullOrEmpty(body)) body = NetworkError(request.error);
+        request.Dispose();
+        return body;
+#endif
+    }
+
+    private void HandleResponse(string responseString)
+    {
+        _inFlight = false;
+        activeRequest.request = null;
+
+        Dictionary<string, object> result = ExtractResult(responseString);
+
+        // only a request sent with a session can have it expire
+        if (!activeRequest.isAuth && _activeHadSession && IsSessionExpired(result) && _sessionRetryCount < MAX_SESSION_RETRIES)
+        {
+            _sessionRetryCount++;
+            LogString("S2S session expired, re-authenticating (retry " + _sessionRetryCount + ")");
+            ResetSession();
+            QueueAuthenticate(null, true); // goes ahead of the expired request, which is resent after
+            return;
+        }
+
+        _requestQueue.RemoveAt(0);
+        if (!activeRequest.isAuth)
+        {
+            _sessionRetryCount = 0;
+        }
+
+        string json = JsonWriter.Serialize(result);
+        LogString((GetInt(result, "status") == 200 ? "S2S Response: " : "S2S Failed: ") + json);
+
+        if (activeRequest.isAuth)
+        {
+            OnAuthResult(result, json, activeRequest.isReauth);
+        }
+        if (activeRequest.callback != null)
+        {
+            activeRequest.callback(json);
+        }
+    }
+
+    // The message when there is one, else the packet.
+    private static Dictionary<string, object> ExtractResult(string responseString)
+    {
+        Dictionary<string, object> packet = null;
+        try
+        {
+            packet = JsonReader.Deserialize(responseString) as Dictionary<string, object>;
+        }
+        catch (Exception) { }
+
+        if (packet == null)
+        {
+            return (Dictionary<string, object>)JsonReader.Deserialize(NetworkError("Invalid response: " + responseString));
+        }
+        if (packet.TryGetValue("messageResponses", out object messages) && messages is Array messageArray && messageArray.Length > 0)
+        {
+            if (messageArray.GetValue(0) is Dictionary<string, object> message) return message;
+        }
+        return packet;
+    }
+
+    private static bool IsSessionExpired(Dictionary<string, object> result)
+    {
+        return GetInt(result, "status") != 200 && GetInt(result, "reason_code") == SERVER_SESSION_EXPIRED;
+    }
+
+    private static int GetInt(Dictionary<string, object> dict, string key)
+    {
+        if (dict == null || !dict.TryGetValue(key, out object value)) return 0;
+        try { return Convert.ToInt32(value); }
+        catch (Exception) { return 0; }
+    }
+
+    private static string NetworkError(string message)
+    {
+        return JsonWriter.Serialize(new Dictionary<string, object>
+        {
+            { "status", CLIENT_NETWORK_ERROR },
+            { "reason_code", NETWORK_ERROR_REASON },
+            { "status_message", message ?? "Network error" }
+        });
+    }
+
+    // Drops the session but leaves RTT and uploads alone; the heartbeat stops with the state.
+    private void ResetSession()
+    {
+        _state = State.Disconnected;
+        SessionId = null;
+        _packetId = 0;
+    }
 
     private void ResetHeartbeat()
     {
@@ -298,11 +438,19 @@ public class BrainCloudS2S
 
     public void Authenticate(S2SCallback callback)
     {
+        QueueAuthenticate(callback, false);
+    }
+
+    private void QueueAuthenticate(S2SCallback callback, bool isReauth)
+    {
         LogString("[S2S] Authenticating");
         _state = State.Authenticating;
-        string jsonAuthString = "{\"service\":\"authenticationV2\",\"operation\":\"AUTHENTICATE\",\"data\":{\"appId\":\"" + AppId + "\",\"serverName\":\"" + ServerName + "\",\"serverSecret\":\"" + ServerSecret + "\"}}";
-        _packetId = 0;
-        QueueRequest(jsonAuthString, OnAuthenticationCallback + callback); //OnAuthenticationCallback runs first to set SessionId, then the user callback fires with a valid session.
+        S2SRequest req = new S2SRequest();
+        req.requestData = "{\"service\":\"authenticationV2\",\"operation\":\"AUTHENTICATE\",\"data\":{\"appId\":\"" + AppId + "\",\"serverName\":\"" + ServerName + "\",\"serverSecret\":\"" + ServerSecret + "\"}}";
+        req.callback = callback;
+        req.isAuth = true;
+        req.isReauth = isReauth;
+        QueueRequest(req, isReauth);
     }
 
     public void SendHeartbeat(S2SCallback callback)
@@ -366,111 +514,19 @@ public class BrainCloudS2S
 
     public void RunCallbacks()
     {
-        if (activeRequest.request == null) //if there is no active request, make the first in the queue the active request.
+        if (!_inFlight)
         {
-            if (_requestQueue.Count != 0) //make sure the queue isn't empty
+            if (_requestQueue.Count != 0)
             {
-                activeRequest = (S2SRequest)_requestQueue[0];
+                SendActiveRequest();
             }
         }
-        else //on an update, if we have an active request we need to process it. This is VITAL for WEB_REQUEST becasue it handles requests differently than DOT_NET
+        else
         {
-
-#if DOT_NET
-            HttpWebResponse csharpResponse = null;
-
-            try
+            string responseString = PollActiveResponse();
+            if (responseString != null)
             {
-                LogString("Sending Request: " + activeRequest.requestData);
-                csharpResponse = (HttpWebResponse)activeRequest.request.GetResponse();
-            }
-            catch (Exception e)
-            {
-                LogString("S2S Failed: " + e.ToString());
-                activeRequest.request.Abort();
-                activeRequest.request = null;
-                _requestQueue.RemoveAt(0);
-                return;
-            }
-#endif
-#if USE_WEB_REQUEST
-            string unityResponse = null;
-            if(activeRequest.request.downloadHandler.isDone)
-            {
-                unityResponse = activeRequest.request.downloadHandler.text;
-            }
-            if(!string.IsNullOrEmpty(activeRequest.request.error))
-            {
-                LogString("S2S Failed: " + activeRequest.request.error);
-                activeRequest.callback(activeRequest.request.error);
-                activeRequest.request.Abort();
-                activeRequest.request = null;
-                _requestQueue.RemoveAt(0);
-            }
-#endif
-
-#if DOT_NET
-            if (csharpResponse != null)
-            {
-                //get the response body
-                string responseString = ReadResponseBody(csharpResponse);
-#endif
-#if USE_WEB_REQUEST
-            if (unityResponse != null)
-            {
-            //get the response body
-            string responseString = unityResponse;
-#endif
-                Dictionary<string, object> responseBody = (Dictionary<string, object>)JsonReader.Deserialize(responseString);
-
-                if (responseBody.ContainsKey("messageResponses"))
-                {
-                    //extract the map array
-                    Dictionary<string, object>[] messageArray = (Dictionary<string, object>[])responseBody["messageResponses"];
-                    //extract the map from the map array
-                    Dictionary<string, object> messageResponses = (Dictionary<string, object>)messageArray.GetValue(0);
-                    if ((int)messageResponses["status"] == 200) //success 200
-                    {
-                        LogString("S2S Response: " + responseString);
-
-                        //callback
-                        if (activeRequest.callback != null)
-                        {
-                            activeRequest.callback(JsonWriter.Serialize((Dictionary<string, object>)messageResponses));
-                        }
-
-                        //remove the request finished request form the queue
-                        _requestQueue.RemoveAt(0);
-                    }
-                    else //failed
-                    {
-                        //check if its a session expiry
-                        if (responseBody.ContainsKey("reason_code"))
-                        {
-                            if ((int)responseBody["reason_code"] == SERVER_SESSION_EXPIRED)
-                            {
-                                LogString("S2S session expired");
-                                activeRequest.request.Abort();
-                                Disconnect();
-                                return;
-                            }
-                        }
-
-                        LogString("S2S Failed: " + responseString);
-
-                        //callback
-                        if (activeRequest.callback != null)
-                        {
-                            activeRequest.callback(JsonWriter.Serialize((Dictionary<string, object>)messageResponses));
-                        }
-
-                        activeRequest.request.Abort();
-
-                        //remove the finished request from the queue
-                        _requestQueue.RemoveAt(0);
-                    }
-                }
-                activeRequest.request = null; //reset the active request so that it can move onto the next request.
+                HandleResponse(responseString);
             }
         }
 
@@ -505,44 +561,46 @@ public class BrainCloudS2S
         DisableRTT();
     }
 
-    public void OnAuthenticationCallback(string responseString)
+    // Runs before the auth request's own callback.
+    private void OnAuthResult(Dictionary<string, object> result, string json, bool isReauth)
     {
-        Dictionary<string, object> response = null;
-        try
+        Dictionary<string, object> data = null;
+        if (result.TryGetValue("data", out object dataObj)) data = dataObj as Dictionary<string, object>;
+
+        if (GetInt(result, "status") == 200 && data != null && data.ContainsKey("sessionId"))
         {
-            response = (Dictionary<string, object>)JsonReader.Deserialize(responseString);
-        }
-        catch
-        {
+            SessionId = (string)data["sessionId"];
+            if (data.ContainsKey("heartbeatSeconds"))
+            {
+                _heartbeatSeconds = GetInt(data, "heartbeatSeconds");
+            }
+
+            ResetHeartbeat();
+            _state = State.Authenticated;
+
+            ArrayList waiting = new ArrayList(_waitingForAuthRequestQueue);
+            _waitingForAuthRequestQueue.Clear();
+            foreach (S2SRequest req in waiting)
+            {
+                Request(req.requestData, req.callback);
+            }
             return;
         }
 
-        if (response != null)
+        // Nothing waiting on this auth can run without a session; a failed re-auth also fails the expired request and everything behind it.
+        _state = State.Disconnected;
+        _sessionRetryCount = 0;
+        ArrayList failed = new ArrayList();
+        if (isReauth)
         {
-            ////check if its a failure
-            if (!response.ContainsKey("reason_code"))
-            {
-                Dictionary<string, object> data = (Dictionary<string, object>)response["data"];
-                if (data.ContainsKey("sessionId") && data.ContainsKey("heartbeatSeconds"))
-                {
-                    SessionId = (string)data["sessionId"];
-                    if (data.ContainsKey("heartbeatSeconds"))
-                    {
-                        _heartbeatSeconds = (int)data["heartbeatSeconds"]; // get the heartbeat seconds from braincloud.
-                    }
-
-                    ResetHeartbeat();
-                    _state = State.Authenticated;
-
-                    for (int i = 0; i < _waitingForAuthRequestQueue.Count; i++)
-                    {
-                        S2SRequest req = (S2SRequest)_waitingForAuthRequestQueue[i];
-                        Request(req.requestData, req.callback);
-                    }
-                }
-            }
-            //clear in case a reauthentication is needed.
-            _waitingForAuthRequestQueue.Clear();
+            failed.AddRange(_requestQueue);
+            _requestQueue.Clear();
+        }
+        failed.AddRange(_waitingForAuthRequestQueue);
+        _waitingForAuthRequestQueue.Clear();
+        foreach (S2SRequest req in failed)
+        {
+            if (req.callback != null) req.callback(json);
         }
     }
 

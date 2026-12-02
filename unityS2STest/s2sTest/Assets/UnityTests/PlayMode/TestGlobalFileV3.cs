@@ -2,14 +2,14 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using BrainCloud.JsonFx.Json;
+using NUnit.Framework;
 using Tests.PlayMode;
 using UnityEngine;
 using UnityEngine.TestTools;
 
 public class TestGlobalFileV3 : TestFixtureBase
 {
-    // Static so they survive NUnit's per-test class instantiation and persist
-    // across the ordered test sequence.
+    // Static so they survive NUnit's per-test class instantiation; Order keeps the GFV3 sequence.
     private static string _gfv3FolderTreeId = "";
     private static string _gfv3FileId = "";
     private static int _gfv3FileVersion = 1;
@@ -22,23 +22,31 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 1 (parity: dotnet #8): SysGetGlobalFileList
+    // SysGetGlobalFileList
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3GetGlobalFileList()
+    [UnityTest, Order(1)]
+    public IEnumerator TestGetGlobalFileList()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         _tc.context.GlobalFileV3.SysGetGlobalFileList("", true, OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
         LogResults("SysGetGlobalFileList failed", _tc.successCount == 2);
+
+        // the cases below work inside s2s_test_folder; create it if this app doesn't have it yet
+        var gfv3 = _tc.context.GlobalFileV3;
+        yield return _tc.StartCoroutine(Send(_tc.context, cb => gfv3.SysLookupFolder("s2s_test_folder", cb)));
+        if (Status(Last) != 200)
+        {
+            yield return _tc.StartCoroutine(Send(_tc.context, cb => gfv3.SysCreateFolder("", -1, "s2s_test_folder", "S2S integration test root", false, cb)));
+        }
     }
 
     // -----------------------------------------------------------------------
-    // Test 2 (parity: dotnet #9): SysLookupFolder
+    // SysLookupFolder
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3LookupFolder()
+    [UnityTest, Order(2)]
+    public IEnumerator TestLookupFolder()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -48,10 +56,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 3 (parity: dotnet #10): SysCreateFolder — captures treeId
+    // SysCreateFolder — captures treeId
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3CreateFolder()
+    [UnityTest, Order(3)]
+    public IEnumerator TestCreateFolder()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -79,10 +87,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 4 (parity: dotnet #11): UploadGlobalFile — captures fileId/version
+    // UploadGlobalFile — captures fileId/version
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3UploadGlobalFile()
+    [UnityTest, Order(4)]
+    public IEnumerator TestUploadGlobalFile()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -113,10 +121,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 5 (parity: dotnet #12): SysGetFileInfo
+    // SysGetFileInfo
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3GetFileInfo()
+    [UnityTest, Order(5)]
+    public IEnumerator TestGetFileInfo()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -126,10 +134,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 6 (parity: dotnet #13): SysGetFileInfoSimple
+    // SysGetFileInfoSimple
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3GetFileInfoSimple()
+    [UnityTest, Order(6)]
+    public IEnumerator TestGetFileInfoSimple()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -140,10 +148,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 7 (parity: dotnet #14): SysCheckFilenameExists
+    // SysCheckFilenameExists
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3CheckFilenameExists()
+    [UnityTest, Order(7)]
+    public IEnumerator TestCheckFilenameExists()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -154,10 +162,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 8 (parity: dotnet #15): SysCheckFullpathFilenameExists
+    // SysCheckFullpathFilenameExists
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3CheckFullpathFilenameExists()
+    [UnityTest, Order(8)]
+    public IEnumerator TestCheckFullpathFilenameExists()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -168,10 +176,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 9 (parity: dotnet #16): SysGetGlobalCDNUrl
+    // SysGetGlobalCDNUrl
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3GetGlobalCDNUrl()
+    [UnityTest, Order(9)]
+    public IEnumerator TestGetGlobalCDNUrl()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -181,10 +189,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 10 (parity: dotnet #17): SysCopyGlobalFile
+    // SysCopyGlobalFile
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3CopyGlobalFile()
+    [UnityTest, Order(10)]
+    public IEnumerator TestCopyGlobalFile()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -196,10 +204,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 11 (parity: dotnet #18): SysMoveGlobalFile
+    // SysMoveGlobalFile
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3MoveGlobalFile()
+    [UnityTest, Order(11)]
+    public IEnumerator TestMoveGlobalFile()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -211,10 +219,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 12 (parity: dotnet #19): SysRenameFolder
+    // SysRenameFolder
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3RenameFolder()
+    [UnityTest, Order(12)]
+    public IEnumerator TestRenameFolder()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -225,10 +233,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 13 (parity: dotnet #20): SysDeleteGlobalFiles — cleanup files
+    // SysDeleteGlobalFiles — cleanup files
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3DeleteGlobalFiles()
+    [UnityTest, Order(13)]
+    public IEnumerator TestDeleteGlobalFiles()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());
@@ -239,10 +247,10 @@ public class TestGlobalFileV3 : TestFixtureBase
     }
 
     // -----------------------------------------------------------------------
-    // Test 14 (parity: dotnet #21): SysDeleteFolder — cleanup folder
+    // SysDeleteFolder — cleanup folder
     // -----------------------------------------------------------------------
-    [UnityTest]
-    public IEnumerator TestGFV3DeleteFolder()
+    [UnityTest, Order(14)]
+    public IEnumerator TestDeleteFolder()
     {
         _tc.context.Authenticate(OnSuccess);
         yield return _tc.StartCoroutine(_tc.Run());

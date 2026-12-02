@@ -1,3 +1,5 @@
+using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -216,6 +218,84 @@ namespace Tests.PlayMode
                 message = string.Format("\r\n{0}\r\n{1}", prefix, message);
             }
             Debug.Log(message);
+        }
+
+        // ---- S2S test catalogue helpers (scripts/s2slibs/README.md)
+
+        protected const string TIME_READ = "{\"service\":\"time\",\"operation\":\"READ\"}";
+        protected const string BAD_OPERATION = "{\"service\":\"time\",\"operation\":\"REAAAD\"}";
+        protected const string RUN_SCRIPT = "{\"service\":\"script\",\"operation\":\"RUN\",\"data\":{\"scriptName\":\"AddTwoNumbers\",\"scriptData\":{\"num1\":1,\"num2\":2}}}";
+        protected const string UNICODE_TEXT = "Player wysłał(a) ci zaproszenie do znajomych 日本語";
+        protected const string UNICODE_SCRIPT = "{\"service\":\"script\",\"operation\":\"RUN\",\"data\":{\"scriptName\":\"testScript2\",\"scriptData\":{\"profileIds\":[\"Some profile ID\"],\"alertContent\":{\"body\":\"" + UNICODE_TEXT + "\"},\"customData\":{}}}}";
+        protected const int SESSION_EXPIRED = 40365;
+
+        // Replaces the fixture's context so TearDown still cleans it up.
+        protected BrainCloudS2S NewContext(bool autoAuth = false, string serverSecret = null)
+        {
+            _tc.context = new BrainCloudS2S();
+            _tc.context.Init(AppId, ServerName, serverSecret ?? ServerSecret, autoAuth, S2S_URL);
+            _tc.context.LoggingEnabled = true;
+            return _tc.context;
+        }
+
+        // Pumps the context until done() or the timeout.
+        protected IEnumerator Pump(BrainCloudS2S ctx, Func<bool> done, float timeoutSecs = 20)
+        {
+            var start = DateTime.Now;
+            while (!done() && (DateTime.Now - start).TotalSeconds < timeoutSecs)
+            {
+                ctx.RunCallbacks();
+                yield return null;
+            }
+        }
+
+        protected static Dictionary<string, object> Parse(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            try { return JsonReader.Deserialize(json) as Dictionary<string, object>; }
+            catch (Exception) { return null; }
+        }
+
+        protected static int Status(string json)
+        {
+            var d = Parse(json);
+            return d != null && d.ContainsKey("status") ? Convert.ToInt32(d["status"]) : 0;
+        }
+
+        protected static int Reason(string json)
+        {
+            var d = Parse(json);
+            return d != null && d.ContainsKey("reason_code") ? Convert.ToInt32(d["reason_code"]) : 0;
+        }
+
+        protected static Dictionary<string, object> Data(string json) => (Dictionary<string, object>)Parse(json)["data"];
+
+        // Response of the last Send/Auth/Call.
+        protected string Last;
+
+        protected IEnumerator Send(BrainCloudS2S ctx, Action<BrainCloudS2S.S2SCallback> send)
+        {
+            Last = null;
+            send(r => Last = r);
+            yield return Pump(ctx, () => Last != null);
+        }
+
+        protected IEnumerator Auth(BrainCloudS2S ctx) => Send(ctx, cb => ctx.Authenticate(cb));
+        protected IEnumerator Call(BrainCloudS2S ctx, string json) => Send(ctx, cb => ctx.Request(json, cb));
+
+        // Responses of the last CallAll, in request order.
+        protected string[] Results;
+
+        protected IEnumerator CallAll(BrainCloudS2S ctx, params string[] requests)
+        {
+            Results = new string[requests.Length];
+            int done = 0;
+            for (int i = 0; i < requests.Length; i++)
+            {
+                int index = i;
+                ctx.Request(requests[i], r => { Results[index] = r; done++; });
+            }
+            yield return Pump(ctx, () => done == requests.Length);
         }
 
         protected void LogResults(string errorMessage, bool testPassed)

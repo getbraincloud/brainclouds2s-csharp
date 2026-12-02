@@ -1,563 +1,564 @@
-// [dsl] This needs to be rewritten.
-// I had to hack it so it fails on the first fail. and also exit on success so it
-// doesn't get stuck in infinite loop
+// S2S test catalogue (scripts/s2slibs/README.md): each case runs as startTest("<Group>.<Case>").
+// Output is parsed by bccm: "-----<Name> START-----", "----- PASS -----", "TESTS FAIL - <Name> - <message>".
 
 using System;
-using System.Collections;
-using BrainCloud.JsonFx.Json;
 using System.Collections.Generic;
-using System.Threading;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
+using BrainCloud.JsonFx.Json;
 
 namespace s2sTest
 {
     class Program
     {
+        const string TIME_READ = "{\"service\":\"time\",\"operation\":\"READ\"}";
+        const string BAD_OPERATION = "{\"service\":\"time\",\"operation\":\"REAAAD\"}";
+        const string RUN_SCRIPT = "{\"service\":\"script\",\"operation\":\"RUN\",\"data\":{\"scriptName\":\"AddTwoNumbers\",\"scriptData\":{\"num1\":1,\"num2\":2}}}";
+        const string UNICODE_TEXT = "Player wysłał(a) ci zaproszenie do znajomych 日本語";
+        const string UNICODE_SCRIPT = "{\"service\":\"script\",\"operation\":\"RUN\",\"data\":{\"scriptName\":\"testScript2\",\"scriptData\":{\"profileIds\":[\"Some profile ID\"],\"alertContent\":{\"body\":\"" + UNICODE_TEXT + "\"},\"customData\":{}}}}";
+        const int SESSION_EXPIRED = 40365;
+
+        static string s2sUrl = "";
+        static string appId = "";
+        static string serverName = "";
+        static string serverSecret = "";
+
+        static string currentTestName = "";
+        static int failures = 0;
+
         static void Main(string[] args)
         {
-            // Load ids.txt
-            string s2sUrl = "";
-            string appId = "";
-            string serverName = "";
-            string serverSecret = "";
-            using (var reader = new StreamReader("ids.txt"))
+            LoadIds();
+
+            // CreateContext
+            Test("CreateContext.Create", () =>
             {
-                Console.WriteLine("Found ids.txt");
-                string line;
-                while ((line = reader.ReadLine()) != null)
-                {
-                    if (line.StartsWith("s2sUrl="))
-                    {
-                        s2sUrl = line.Substring(("s2sUrl=").Length);
-                        s2sUrl.Trim();
-                    }
-                    else if (line.StartsWith("appId="))
-                    {
-                        appId = line.Substring(("appId=").Length);
-                        appId.Trim();
-                    }
-                    else if (line.StartsWith("serverSecret="))
-                    {
-                        serverSecret = line.Substring(("serverSecret=").Length);
-                        serverSecret.Trim();
-                    }
-                    else if (line.StartsWith("serverName="))
-                    {
-                        serverName = line.Substring(("serverName=").Length);
-                        serverName.Trim();
-                    }
-                }
-            }
+                var ctx = NewContext();
+                Expect(ctx.IsInitialized, "context not initialized");
+                Expect(ctx.SessionId == null, "new context already has a session");
+            });
 
-            string currentTestName = "";
-            int successCounter = 0;
-            Int64 lastServerTime = 0;
-
-            // Shared state for GlobalFileV3 tests
-            string gfv3FileId = "";
-            int gfv3FileVersion = 1;
-            string gfv3FolderTreeId = "";
-
-            BrainCloudS2S context = new BrainCloudS2S();
-            context.Init(appId, serverName, serverSecret, false, s2sUrl);
-            context.LoggingEnabled = true;
-            Stopwatch stopwatch = new Stopwatch();
-
-
-            void startTest(string testName)
+            // ValidContext
+            var valid = NewContext();
+            Test("ValidContext.Authenticate", () =>
             {
-                currentTestName = testName;
-                Console.WriteLine("\n-----" + currentTestName + " START-----");
-                stopwatch.Restart();
-            }
+                ExpectOk(Auth(valid));
+                Expect(valid.SessionId != null, "no session after auth");
 
+                // two auths back to back both succeed
+                var ctx = NewContext();
+                int ok = 0, done = 0;
+                for (int i = 0; i < 2; i++) ctx.Authenticate(r => { done++; if (Status(Parse(r)) == 200) ok++; });
+                Pump(ctx, () => done == 2);
+                Expect(ok == 2, ok + "/2 auths succeeded");
 
-            //Begin Tests
-            //Test 1 - Test Auth
-            stopwatch.Start();
-            startTest("TestAuthentication");
-            context.Authenticate(onTestAuthenticationCallback);
-
-
-            // Infinite loop, check for timeouts
-            while (true)
+                // a request queued right after authenticate() waits for it
+                ctx = NewContext();
+                string auth = null, time = null;
+                ctx.Authenticate(r => auth = r);
+                ctx.Request(TIME_READ, r => time = r);
+                Pump(ctx, () => auth != null && time != null);
+                ExpectOk(Parse(auth));
+                ExpectOk(Parse(time));
+            });
+            Test("ValidContext.RunScript", () => ExpectOk(Call(valid, RUN_SCRIPT)));
+            Test("ValidContext.SuccessiveCalls", () => ExpectInOrder(valid, TIME_READ, TIME_READ, TIME_READ));
+            Test("ValidContext.BadRequestJson", () =>
             {
-                if (stopwatch.ElapsedMilliseconds > 20000) // 20 sec. If a call takes more than that, something is clearly wrong and should fail
-                {
-                    testFail("Timedout");
-                }
-
-                context.RunCallbacks();
-                Thread.Sleep(16); // 60 fps
-            }
-
-
-            void testFail(string message)
+                ExpectFail(Call(valid, "{}"));
+                ExpectOk(Call(valid, TIME_READ));
+            });
+            Test("ValidContext.BadRequest", () =>
             {
-                Console.WriteLine("\nTESTS FAIL - " + currentTestName + " - " + message);
-                Environment.Exit(1);
-            }
-
-            void checkIfFail(string response)
+                ExpectFail(Call(valid, BAD_OPERATION));
+                ExpectOk(Call(valid, TIME_READ));
+            });
+            Test("ValidContext.RunScriptUnicode", () =>
             {
-                try
-                {
-                    var responseData = JsonReader.Deserialize<Dictionary<string, object>>(response);
-                    if ((int)responseData["status"] != 200)
-                    {
-                        testFail("status != 200");
-                    }
-                }
-                catch (Exception e)
-                {
-                    testFail(e.Message);
-                }
-            }
-
-            void checkExpectFail(string response)
+                // testScript2 doesn't echo, so check the packet going out carries the text intact
+                string sent = null;
+                valid.TransportHook = p => { sent = p; return null; };
+                var r = Call(valid, UNICODE_SCRIPT);
+                valid.TransportHook = null;
+                ExpectOk(r);
+                Expect(sent != null && sent.Contains(UNICODE_TEXT), "unicode text not sent unchanged");
+            });
+            Test("ValidContext.RequestBeforeAuthFails", () =>
             {
-                try
-                {
-                    var responseData = JsonReader.Deserialize<Dictionary<string, object>>(response);
-                    if ((int)responseData["status"] == 200)
-                    {
-                        testFail("status == 200. Expected fail");
-                    }
-                }
-                catch (Exception e)
-                {
-                    testFail(e.Message);
-                }
-            }
+                var ctx = NewContext();
+                ExpectFail(Call(ctx, TIME_READ));
+                Expect(ctx.SessionId == null, "request authenticated the context");
+            });
 
-            // -----------------------------------------------------------------------
-            // Tests 1–7: Core S2S dispatcher tests (unchanged)
-            // -----------------------------------------------------------------------
-
-            void onTestAuthenticationCallback(string response)
+            // AutoAuth
+            var auto = NewContext(autoAuth: true);
+            Test("AutoAuth.FirstRequestAuthenticates", () =>
             {
-                checkIfFail(response);
-
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-                successCounter = 0;
-
-                //Test 2 - Test Multiple Auth
-                startTest("TestMultiAuth");
-                context.Authenticate(onTestMultiAuthCallback);
-                context.Authenticate(onTestMultiAuthCallback);
-            }
-
-            void onTestMultiAuthCallback(string response)
+                ExpectOk(Call(auto, TIME_READ));
+                Expect(auto.SessionId != null, "no session after first auto-auth request");
+            });
+            Test("AutoAuth.RunScript", () => ExpectOk(Call(auto, RUN_SCRIPT)));
+            Test("AutoAuth.SuccessiveCalls", () => ExpectInOrder(auto, TIME_READ, TIME_READ, TIME_READ));
+            Test("AutoAuth.BadRequest", () =>
             {
-                checkIfFail(response);
-
-                successCounter++;
-                if (successCounter == 2)
-                {
-                    Console.WriteLine("\n----- PASS -----");
-                    //context.Disconnect();
-                    successCounter = 0;
-
-                    //Test 3 - Test Auth and Request
-                    startTest("AuthAndRequest");
-                    context.Authenticate(onAuthAndRequestCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onAuthAndRequestCallback);
-                }
-            }
-
-            void onAuthAndRequestCallback(string response)
+                ExpectFail(Call(auto, BAD_OPERATION));
+                ExpectOk(Call(auto, TIME_READ));
+            });
+            Test("AutoAuth.BadSecretFails", () =>
             {
-                checkIfFail(response);
+                var bad = NewContext(autoAuth: true, secret: "not-the-secret");
+                var r = Call(bad, TIME_READ);
+                ExpectFail(r);
+                Expect(bad.SessionId == null, "session set after failed auth");
+            });
 
-                successCounter++;
-                if (successCounter == 2)
-                {
-                    Console.WriteLine("\n----- PASS -----");
-                    //context.Disconnect();
-                    successCounter = 0;
-
-                    //Test 4 - Test Empty Auth and Request
-                    startTest("EmptyAuthAndRequest");
-                    //context.Authenticate();
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onEmptyAuthAndRequestCallback);
-                }
-            }
-
-            void onEmptyAuthAndRequestCallback(string response)
+            // BadServerSecret
+            Test("BadServerSecret.AuthFails", () =>
             {
-                checkIfFail(response);
-
-                successCounter++;
-                if (successCounter == 1)
-                {
-                    Console.WriteLine("\n----- PASS -----");
-                    //context.Disconnect();
-                    successCounter = 0;
-
-                    //Test 5 - Test Queue
-                    startTest("TestQueue");
-                    //context.Authenticate();
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueCallback);
-                }
-            }
-
-            void onTestQueueCallback(string response)
+                var bad = NewContext(secret: "not-the-secret");
+                ExpectFail(Auth(bad));
+                Expect(bad.SessionId == null, "session set after failed auth");
+            });
+            Test("BadServerSecret.SuccessiveCallsFail", () =>
             {
-                checkIfFail(response);
+                var bad = NewContext(secret: "not-the-secret");
+                var responses = new List<string>();
+                bad.Authenticate(r => responses.Add(r));
+                for (int i = 0; i < 3; i++) bad.Request(TIME_READ, r => responses.Add(r));
+                Pump(bad, () => responses.Count == 4);
+                foreach (var r in responses) ExpectFail(Parse(r));
+                // and again once the context knows the auth failed
+                ExpectFail(Call(bad, TIME_READ));
+            });
 
-                var responseData = JsonReader.Deserialize<Dictionary<string, object>>(response);
-                Dictionary<string, object> data = (Dictionary<string, object>)responseData["data"];
-                Int64 serverTime = (Int64)data["server_time"];
-
-                if (serverTime > lastServerTime) //check if serverTime is greater than stored server time - this way we know later requests are coming back last in the queue
-                {
-                    successCounter++;
-                    lastServerTime = serverTime;
-                }
-
-                if (successCounter == 3)
-                {
-                    Console.WriteLine("\n----- PASS -----");
-                    //context.Disconnect();
-                    lastServerTime = 0;
-                    successCounter = 0;
-
-                    //Test 6 - Test Queue with fail
-                    startTest("TestQueueWithFail");
-                    //context.Authenticate();
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueWithFailCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"REAAAD\"}", onTestQueueWithFailCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueWithFailCallback);
-                }
-            }
-
-            void onTestQueueWithFailCallback(string response)
+            // BadRequests
+            var badReq = NewContext();
+            Test("BadRequests.SingleBadRequest", () =>
             {
-                var responseData = JsonReader.Deserialize<Dictionary<string, object>>(response);
-                if (responseData.ContainsKey("data"))
-                {
-                    checkIfFail(response);
-
-                    Dictionary<string, object> data = (Dictionary<string, object>)responseData["data"];
-                    Int64 serverTime = (Int64)data["server_time"];
-
-                    if (serverTime > lastServerTime) //check if serverTime is greater than stored server time - this way we know later requests are coming back last in the queue
-                    {
-                        successCounter++;
-                        lastServerTime = serverTime;
-                    }
-                }
-
-                if (successCounter == 2)
-                {
-                    Console.WriteLine("\n----- PASS -----");
-                    //context.Disconnect();
-                    lastServerTime = 0;
-                    successCounter = 0;
-
-                    //Test 7 - Test Queue with random fail (expect 4 passes)
-                    startTest("TestQueueWithRandomFail");
-                    //context.Authenticate();
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueWithRandomFailCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"REAAAD\"}", onTestQueueWithRandomFailCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueWithRandomFailCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueWithRandomFailCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"REAAAD\"}", onTestQueueWithRandomFailCallback);
-                    context.Request("{\"service\":\"time\",\"operation\":\"READ\"}", onTestQueueWithRandomFailCallback);
-                }
-            }
-
-            void onTestQueueWithRandomFailCallback(string response)
+                ExpectOk(Auth(badReq));
+                ExpectFail(Call(badReq, BAD_OPERATION));
+            });
+            Test("BadRequests.QueueWithOneBad", () =>
             {
-                var responseData = JsonReader.Deserialize<Dictionary<string, object>>(response);
-                if (responseData.ContainsKey("data"))
+                var results = CallAll(badReq, TIME_READ, BAD_OPERATION, TIME_READ, TIME_READ);
+                ExpectOk(results[0]);
+                ExpectFail(results[1]);
+                ExpectOk(results[2]);
+                ExpectOk(results[3]);
+
+                // several bad ones mixed in only fail themselves
+                results = CallAll(badReq, BAD_OPERATION, TIME_READ, BAD_OPERATION, BAD_OPERATION, TIME_READ, BAD_OPERATION, TIME_READ);
+                for (int i = 0; i < results.Count; i++)
                 {
-                    checkIfFail(response);
-
-                    Dictionary<string, object> data = (Dictionary<string, object>)responseData["data"];
-                    Int64 serverTime = (Int64)data["server_time"];
-
-                    if (serverTime > lastServerTime) //check if serverTime is greater than stored server time - this way we know later requests are coming back last in the queue
-                    {
-                        successCounter++;
-                        lastServerTime = serverTime;
-                    }
+                    if (i == 1 || i == 4 || i == 6) ExpectOk(results[i]);
+                    else ExpectFail(results[i]);
                 }
+            });
 
-                if (successCounter == 4)
-                {
-                    Console.WriteLine("\n----- PASS -----");
-                    //context.Disconnect();
-                    lastServerTime = 0;
-                    successCounter = 0;
-
-                    // -----------------------------------------------------------------------
-                    // Tests 8–20: GlobalFileV3 service tests
-                    // -----------------------------------------------------------------------
-
-                    // Test 8 - SysGetGlobalFileList (via service method)
-                    startTest("TestGFV3GetGlobalFileList");
-                    //context.Authenticate();
-                    context.GlobalFileV3.SysGetGlobalFileList("", true, onTestGFV3GetGlobalFileListCallback);
-                }
-            }
-
-            // -----------------------------------------------------------------------
-            // Test 8: SysGetGlobalFileList
-            // -----------------------------------------------------------------------
-            void onTestGFV3GetGlobalFileListCallback(string response)
+            // SessionExpiry
+            Test("SessionExpiry.PacketLevelRecovers", () =>
             {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
+                var ctx = NewContext();
+                ExpectOk(Auth(ctx));
+                string oldSession = ctx.SessionId;
+                // the server answers an unknown session with HTTP 403 + packet-level 40365
+                typeof(BrainCloudS2S).GetProperty("SessionId").SetValue(ctx, "invalid-session-id");
+                ExpectOk(Call(ctx, TIME_READ));
+                Expect(ctx.SessionId != null && ctx.SessionId != "invalid-session-id" && ctx.SessionId != oldSession, "no new session");
+            });
+            Test("SessionExpiry.MessageLevelRecovers", () =>
+            {
+                var canned = new Canned(expiriesLeft: 1);
+                var ctx = canned.Context();
+                ExpectOk(Auth(ctx));
+                int calls = 0;
+                string response = null;
+                ctx.Request(TIME_READ, r => { calls++; response = r; });
+                Pump(ctx, () => response != null);
+                Pump(ctx, () => false, 200); // a second callback would show up here
+                ExpectOk(Parse(response));
+                Expect(calls == 1, "callback ran " + calls + " times");
+                Expect(canned.Auths == 2, "expected 1 re-auth, got " + (canned.Auths - 1));
+                Expect(canned.Sent.Count == 2 && canned.Sent[1] == "s2", "request not resent on the new session: " + string.Join(",", canned.Sent));
+            });
+            Test("SessionExpiry.RetryLimit", () =>
+            {
+                var canned = new Canned(expiriesLeft: int.MaxValue);
+                var ctx = canned.Context();
+                ExpectOk(Auth(ctx));
+                string first = null, next = null;
+                ctx.Request(TIME_READ, r => { first = r; canned.ExpiriesLeft = 0; });
+                ctx.Request(TIME_READ, r => next = r);
+                Pump(ctx, () => next != null);
+                var firstResult = Parse(first);
+                Expect(Reason(firstResult) == SESSION_EXPIRED, "expected 40365, got " + first);
+                Expect(canned.Auths == 4, "expected 3 re-auths, got " + (canned.Auths - 1));
+                ExpectOk(Parse(next));
+            });
+            Test("SessionExpiry.ReauthFailureFailsQueue", () =>
+            {
+                var canned = new Canned(expiriesLeft: 1);
+                var ctx = canned.Context();
+                ExpectOk(Auth(ctx));
+                canned.FailAuth = true;
+                var responses = new List<string>();
+                for (int i = 0; i < 3; i++) ctx.Request(TIME_READ, r => responses.Add(r));
+                Pump(ctx, () => responses.Count == 3);
+                foreach (var r in responses) Expect(Reason(Parse(r)) == Canned.AUTH_FAIL_REASON, "expected the auth failure, got " + r);
+            });
 
-                // The tests below work inside s2s_test_folder; create it if this app doesn't have it yet.
-                context.GlobalFileV3.SysLookupFolder("s2s_test_folder", lookup =>
+            Test("SessionExpiry.OtherErrorsNotRetried", () =>
+            {
+                var canned = new Canned(expiriesLeft: 0);
+                var ctx = canned.Context();
+                ExpectOk(Auth(ctx));
+                canned.NextError = 500;
+                var r = Call(ctx, TIME_READ);
+                Expect(Status(r) == 500, "expected the 500, got " + JsonWriter.Serialize(r));
+                Expect(canned.Auths == 1, "re-authenticated on a 500");
+                Expect(canned.Sent.Count == 1, "request resent");
+            });
+
+            // Callbacks: RunWithTimeout and Sync.Request are N/A (no RunCallbacks(timeout) or blocking request in C#).
+            Test("Callbacks.NullCallback", () =>
+            {
+                var ctx = NewContext();
+                ExpectOk(Auth(ctx));
+                ctx.Request(TIME_READ, null);
+                ExpectOk(Call(ctx, TIME_READ)); // queued behind it, so the null one completed first
+            });
+            Test("Callbacks.ErrorReturnsJson", () =>
+            {
+                // empty body, HTTP error with no messages, transport failure
+                foreach (var body in new[] { "", "{\"status\":500,\"reason_code\":0}", null })
                 {
-                    if (statusOf(lookup) == 200) startGFV3LookupFolder();
-                    else context.GlobalFileV3.SysCreateFolder("", -1, "s2s_test_folder", "S2S integration test root", false, created => startGFV3LookupFolder());
+                    var ctx = new BrainCloudS2S();
+                    ctx.Init("00000", "canned", "canned", false, "http://localhost:1/s2sdispatcher");
+                    ctx.TransportHook = p => body ?? throw new IOException("canned network failure");
+                    var r = Call(ctx, TIME_READ);
+                    Expect(r.ContainsKey("status") && Status(r) != 200, "no error status for body " + (body ?? "<throw>"));
+                }
+                // real connection failure
+                var offline = new BrainCloudS2S();
+                offline.Init("00000", "canned", "canned", false, "http://localhost:1/s2sdispatcher");
+                Expect(Status(Call(offline, TIME_READ)) == 900, "expected 900 for a refused connection");
+            });
+
+            // Heartbeat
+            Test("Heartbeat.KeepsSessionAlive", () =>
+            {
+                var ctx = NewContext();
+                ExpectOk(Auth(ctx));
+                string session = ctx.SessionId;
+                string hb = null;
+                ctx.SendHeartbeat(r => hb = r);
+                Pump(ctx, () => hb != null);
+                ExpectOk(Parse(hb));
+                ExpectOk(Call(ctx, TIME_READ));
+                Expect(ctx.SessionId == session, "session changed");
+            });
+
+            // GlobalFileV3
+            RunGlobalFileV3(valid);
+
+            // PRL
+            Test("PRL.IsPreReadyLaunch", () =>
+            {
+                WithEnv("PRE_READY_LAUNCH", "true", () => Expect(BrainCloudS2SPrl.IsPreReadyLaunch(), "true not detected"));
+                WithEnv("PRE_READY_LAUNCH", null, () => Expect(!BrainCloudS2SPrl.IsPreReadyLaunch(), "unset reported as PRL"));
+            });
+            Test("PRL.GetTimeoutSecs", () =>
+            {
+                WithEnv("PRL_TIMEOUT_SECS", "42", () => Expect(BrainCloudS2SPrl.GetTimeoutSecs() == 42, "PRL_TIMEOUT_SECS ignored"));
+                WithEnv("PRL_TIMEOUT_SECS", null, () =>
+                    WithEnv("PRE_READY_LAUNCH_TIMEOUT_SECS", null, () => Expect(BrainCloudS2SPrl.GetTimeoutSecs() == 60, "default not 60")));
+            });
+            Test("PRL.ParseServerContext", () =>
+            {
+                WithEnv("SERVER_CONTEXT", "{\"lobbyId\":\"abc\"}", () =>
+                    Expect((string)BrainCloudS2SPrl.ParseServerContext()["lobbyId"] == "abc", "lobbyId not parsed"));
+                WithEnv("SERVER_CONTEXT", "not json", () => Expect(BrainCloudS2SPrl.ParseServerContext().Count == 0, "bad json not empty"));
+            });
+
+            // Logging
+            Test("Logging.SecretRedaction", () =>
+            {
+                CaptureConsole(log =>
+                {
+                    var ctx = NewContext();
+                    ExpectOk(Auth(ctx));
+                    Call(ctx, TIME_READ);
+                    Expect(!log.ToString().Contains(serverSecret) && !log.ToString().Contains(ctx.SessionId), "secret or session id logged");
+                    Expect(log.ToString().Contains("[REDACTED]"), "nothing redacted");
                 });
-            }
-
-            int statusOf(string response)
-            {
-                try { return (int)JsonReader.Deserialize<Dictionary<string, object>>(response)["status"]; }
-                catch (Exception) { return 0; }
-            }
-
-            void startGFV3LookupFolder()
-            {
-                // Test 9 - SysLookupFolder
-                startTest("TestGFV3LookupFolder");
-                context.GlobalFileV3.SysLookupFolder("s2s_test_folder", onTestGFV3LookupFolderCallback);
-            }
-
-            // -----------------------------------------------------------------------
-            // Test 9: SysLookupFolder
-            // -----------------------------------------------------------------------
-            void onTestGFV3LookupFolderCallback(string response)
-            {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 10 - SysCreateFolder
-                startTest("TestGFV3CreateFolder");
-                //context.Authenticate();
-                context.GlobalFileV3.SysCreateFolder("s2s_test_folder", -1, "s2s_test_folder_2", "S2S integration test folder", false, onTestGFV3CreateFolderCallback);
-            }
-
-            // -----------------------------------------------------------------------
-            // Test 10: SysCreateFolder — captures treeId for subsequent tests
-            // -----------------------------------------------------------------------
-            void onTestGFV3CreateFolderCallback(string response)
-            {
-                checkIfFail(response);
-
-                try
+                CaptureConsole(log =>
                 {
-                    var r = JsonReader.Deserialize<Dictionary<string, object>>(response);
-                    var d = (Dictionary<string, object>)r["data"];
-                    gfv3FolderTreeId = (string)d["createdTreeId"];
-                }
-                catch (Exception e)
+                    var ctx = NewContext();
+                    ctx.ShowSecretLogs(true);
+                    ExpectOk(Auth(ctx));
+                    Expect(log.ToString().Contains(ctx.SessionId), "session id hidden with ShowSecretLogs(true)");
+                }, echo: false);
+            });
+
+            // RTT last; it leaves a socket behind
+            Test("RTT.EnableAndReceive", () =>
+            {
+                string connected = null, raw = null;
+                valid.EnableRTT(r => connected = r);
+                Pump(valid, () => connected != null);
+                Expect(valid.IsRTTEnabled(), "RTT not connected: " + connected);
+                valid.RegisterRTTRawCallback(r => raw = r);
+                ExpectOk(Wait(valid, cb => valid.ConnectToChannel(appId + ":sy:mysyschannel", cb)));
+                valid.SendRawRTTPacket(new Dictionary<string, object> { { "playerName", "braincloudTester" } });
+                Pump(valid, () => raw != null);
+            });
+            Test("RTT.Disable", () =>
+            {
+                if (!valid.IsRTTEnabled())
                 {
-                    testFail("Could not extract treeId from SysCreateFolder response: " + e.Message);
+                    string c = null;
+                    valid.EnableRTT(r => c = r);
+                    Pump(valid, () => c != null);
                 }
+                valid.DisableRTT();
+                Pump(valid, () => !valid.IsRTTEnabled());
+                Expect(!valid.IsRTTEnabled(), "still enabled after DisableRTT");
+                string connected = null;
+                valid.EnableRTT(r => connected = r);
+                Pump(valid, () => connected != null);
+                Expect(valid.IsRTTEnabled(), "re-enable failed: " + connected);
+                valid.DisableRTT();
+            });
 
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
+            if (failures == 0)
+            {
+                Console.WriteLine("\nALL TESTS PASS!");
+                Environment.Exit(0);
+            }
+            Console.WriteLine("\n" + failures + " TEST(S) FAILED");
+            Environment.Exit(1);
+        }
 
-                // Test 11 - UploadGlobalFile
-                startTest("TestGFV3UploadGlobalFile");
-                //context.Authenticate();
-                byte[] testFileData = System.Text.Encoding.UTF8.GetBytes("Hello from brainCloud S2S file upload test!");
-                context.GlobalFileV3.UploadGlobalFile(gfv3FolderTreeId, "s2s_test_file.txt", true, testFileData, onTestGFV3UploadCallback);
+        static void RunGlobalFileV3(BrainCloudS2S ctx)
+        {
+            var gfv3 = ctx.GlobalFileV3;
+            string fileId = "", treeId = "";
+            int fileVersion = 1;
+
+            Test("GlobalFileV3.GetGlobalFileList", () =>
+            {
+                ExpectOk(Wait(ctx, cb => gfv3.SysGetGlobalFileList("", true, cb)));
+                // the cases below work inside s2s_test_folder; create it if this app doesn't have it yet
+                if (Status(Wait(ctx, cb => gfv3.SysLookupFolder("s2s_test_folder", cb))) != 200)
+                    Wait(ctx, cb => gfv3.SysCreateFolder("", -1, "s2s_test_folder", "S2S integration test root", false, cb));
+            });
+            Test("GlobalFileV3.LookupFolder", () => ExpectOk(Wait(ctx, cb => gfv3.SysLookupFolder("s2s_test_folder", cb))));
+            Test("GlobalFileV3.CreateFolder", () =>
+            {
+                var r = Wait(ctx, cb => gfv3.SysCreateFolder("s2s_test_folder", -1, "s2s_test_folder_2", "S2S integration test folder", false, cb));
+                ExpectOk(r);
+                treeId = (string)Data(r)["createdTreeId"];
+            });
+            Test("GlobalFileV3.UploadGlobalFile", () =>
+            {
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes("Hello from brainCloud S2S file upload test!");
+                var r = Wait(ctx, cb => gfv3.UploadGlobalFile(treeId, "s2s_test_file.txt", true, bytes, cb));
+                ExpectOk(r);
+                var details = (Dictionary<string, object>)((Dictionary<string, object>)Data(r)["fileDetails"])["fileDetails"];
+                fileId = (string)details["fileId"];
+                fileVersion = (int)details["version"];
+            });
+            Test("GlobalFileV3.GetFileInfo", () => ExpectOk(Wait(ctx, cb => gfv3.SysGetFileInfo(fileId, cb))));
+            Test("GlobalFileV3.GetFileInfoSimple", () => ExpectOk(Wait(ctx, cb => gfv3.SysGetFileInfoSimple("s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt", cb))));
+            Test("GlobalFileV3.CheckFilenameExists", () => ExpectOk(Wait(ctx, cb => gfv3.SysCheckFilenameExists("s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt", cb))));
+            Test("GlobalFileV3.CheckFullpathFilenameExists", () => ExpectOk(Wait(ctx, cb => gfv3.SysCheckFullpathFilenameExists("s2s_test_folder/s2s_test_folder_2/s2s_test_file.txt", cb))));
+            Test("GlobalFileV3.GetGlobalCDNUrl", () => ExpectOk(Wait(ctx, cb => gfv3.SysGetGlobalCDNUrl(fileId, cb))));
+            Test("GlobalFileV3.CopyGlobalFile", () => ExpectOk(Wait(ctx, cb => gfv3.SysCopyGlobalFile(fileId, fileVersion, treeId, -1, "s2s_file_copy.txt", true, cb))));
+            Test("GlobalFileV3.MoveGlobalFile", () => ExpectOk(Wait(ctx, cb => gfv3.SysMoveGlobalFile(fileId, fileVersion, treeId, -1, "s2s_file_moved.txt", true, cb))));
+            Test("GlobalFileV3.RenameFolder", () => ExpectOk(Wait(ctx, cb => gfv3.SysRenameFolder(treeId, -1, "s2s_test_folder_renamed", cb))));
+            Test("GlobalFileV3.DeleteGlobalFiles", () => ExpectOk(Wait(ctx, cb => gfv3.SysDeleteGlobalFiles(treeId, "s2s_test_folder/s2s_test_folder_renamed", -1, true, cb))));
+            Test("GlobalFileV3.DeleteFolder", () => ExpectOk(Wait(ctx, cb => gfv3.SysDeleteFolder(treeId, "s2s_test_folder/s2s_test_folder_renamed", -1, true, cb))));
+        }
+
+        // Fakes the server through TransportHook: auth hands out s1, s2, ...; requests expire while ExpiriesLeft > 0.
+        class Canned
+        {
+            public const int AUTH_FAIL_REASON = 40213;
+            public int Auths;
+            public int ExpiriesLeft;
+            public bool FailAuth;
+            public int NextError; // one-shot non-expiry error status
+            public List<string> Sent = new List<string>(); // session id of each non-auth packet
+
+            public Canned(int expiriesLeft) { ExpiriesLeft = expiriesLeft; }
+
+            public BrainCloudS2S Context()
+            {
+                var ctx = new BrainCloudS2S();
+                ctx.Init("00000", "canned", "canned", false, "http://localhost:1/s2sdispatcher");
+                ctx.LoggingEnabled = true;
+                ctx.TransportHook = Respond;
+                return ctx;
             }
 
-            // -----------------------------------------------------------------------
-            // Test 11: UploadGlobalFile — captures fileId/version for subsequent tests
-            // -----------------------------------------------------------------------
-            void onTestGFV3UploadCallback(string response)
+            string Respond(string packetJson)
             {
-                checkIfFail(response);
-
-                try
+                var packet = Parse(packetJson);
+                var message = (Dictionary<string, object>)((Array)packet["messages"]).GetValue(0);
+                if ((string)message["operation"] == "AUTHENTICATE")
                 {
-                    var r = JsonReader.Deserialize<Dictionary<string, object>>(response);
-                    var d = (Dictionary<string, object>)r["data"];
-                    var fd = (Dictionary<string, object>)d["fileDetails"];
-                    var ffd = (Dictionary<string, object>)fd["fileDetails"];
-                    gfv3FileId = (string)ffd["fileId"];
-                    gfv3FileVersion = (int)ffd["version"];
+                    Auths++;
+                    if (FailAuth) return Packet(new { status = 403, reason_code = AUTH_FAIL_REASON, status_message = "canned auth failure" });
+                    return Packet(new { status = 200, data = new { sessionId = "s" + Auths, heartbeatSeconds = 1800 } });
                 }
-                catch (Exception e)
+                Sent.Add(packet.ContainsKey("sessionId") ? (string)packet["sessionId"] : "");
+                if (NextError != 0)
                 {
-                    testFail("Could not extract fileId/version from UploadGlobalFile response: " + e.Message);
+                    int status = NextError;
+                    NextError = 0;
+                    return Packet(new { status, reason_code = 0, status_message = "canned error" });
                 }
-
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 12 - SysGetFileInfo
-                startTest("TestGFV3GetFileInfo");
-                //context.Authenticate();
-                context.GlobalFileV3.SysGetFileInfo(gfv3FileId, onTestGFV3GetFileInfoCallback);
+                if (ExpiriesLeft > 0)
+                {
+                    ExpiriesLeft--;
+                    return Packet(new { status = 403, reason_code = SESSION_EXPIRED, status_message = "canned expiry" });
+                }
+                return Packet(new { status = 200, data = new { server_time = 1 } });
             }
 
-            // -----------------------------------------------------------------------
-            // Test 12: SysGetFileInfo
-            // -----------------------------------------------------------------------
-            void onTestGFV3GetFileInfoCallback(string response)
-            {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
+            // HTTP 200 with the result as messageResponses[0], the message-level shape
+            static string Packet(object message) => JsonWriter.Serialize(new { packetId = 0, messageResponses = new[] { message } });
+        }
 
-                // Test 13 - SysGetFileInfoSimple
-                startTest("TestGFV3GetFileInfoSimple");
-                //context.Authenticate();
-                context.GlobalFileV3.SysGetFileInfoSimple("s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt", onTestGFV3GetFileInfoSimpleCallback);
+        // ---------------------------------------------------------------- harness
+
+        static void Test(string name, Action body)
+        {
+            currentTestName = name;
+            Console.WriteLine("\n-----" + name + " START-----");
+            try
+            {
+                body();
+                Console.WriteLine("\n----- PASS -----");
             }
-
-            // -----------------------------------------------------------------------
-            // Test 13: SysGetFileInfoSimple
-            // -----------------------------------------------------------------------
-            void onTestGFV3GetFileInfoSimpleCallback(string response)
+            catch (Exception e)
             {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 14 - SysCheckFilenameExists
-                startTest("TestGFV3CheckFilenameExists");
-                //context.Authenticate();
-                context.GlobalFileV3.SysCheckFilenameExists("s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt", onTestGFV3CheckFilenameExistsCallback);
+                failures++;
+                Console.WriteLine("\nTESTS FAIL - " + name + " - " + e.Message.Replace('\n', ' '));
             }
+        }
 
-            // -----------------------------------------------------------------------
-            // Test 14: SysCheckFilenameExists
-            // -----------------------------------------------------------------------
-            void onTestGFV3CheckFilenameExistsCallback(string response)
+        static BrainCloudS2S NewContext(bool autoAuth = false, string secret = null)
+        {
+            var ctx = new BrainCloudS2S();
+            ctx.Init(appId, serverName, secret ?? serverSecret, autoAuth, s2sUrl);
+            ctx.LoggingEnabled = true;
+            return ctx;
+        }
+
+        static void Pump(BrainCloudS2S ctx, Func<bool> done, int timeoutMs = 20000)
+        {
+            var sw = Stopwatch.StartNew();
+            while (!done())
             {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 15 - SysCheckFullpathFilenameExists
-                startTest("TestGFV3CheckFullpathFilenameExists");
-                //context.Authenticate();
-                context.GlobalFileV3.SysCheckFullpathFilenameExists("s2s_test_folder/s2s_test_folder_2/s2s_test_file.txt", onTestGFV3CheckFullpathFilenameExistsCallback);
+                if (sw.ElapsedMilliseconds > timeoutMs)
+                {
+                    if (timeoutMs >= 1000) throw new Exception("Timed out");
+                    return;
+                }
+                ctx.RunCallbacks();
+                Thread.Sleep(16);
             }
+        }
 
-            // -----------------------------------------------------------------------
-            // Test 15: SysCheckFullpathFilenameExists
-            // -----------------------------------------------------------------------
-            void onTestGFV3CheckFullpathFilenameExistsCallback(string response)
+        static Dictionary<string, object> Wait(BrainCloudS2S ctx, Action<BrainCloudS2S.S2SCallback> send)
+        {
+            string response = null;
+            send(r => response = r);
+            Pump(ctx, () => response != null);
+            return Parse(response);
+        }
+
+        static Dictionary<string, object> Auth(BrainCloudS2S ctx) => Wait(ctx, cb => ctx.Authenticate(cb));
+        static Dictionary<string, object> Call(BrainCloudS2S ctx, string json) => Wait(ctx, cb => ctx.Request(json, cb));
+
+        static List<Dictionary<string, object>> CallAll(BrainCloudS2S ctx, params string[] requests)
+        {
+            var results = new Dictionary<string, object>[requests.Length];
+            int done = 0;
+            for (int i = 0; i < requests.Length; i++)
             {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 16 - SysGetGlobalCDNUrl
-                startTest("TestGFV3GetGlobalCDNUrl");
-                //context.Authenticate();
-                context.GlobalFileV3.SysGetGlobalCDNUrl(gfv3FileId, onTestGFV3GetGlobalCDNUrlCallback);
+                int index = i;
+                ctx.Request(requests[i], r => { results[index] = Parse(r); done++; });
             }
+            Pump(ctx, () => done == requests.Length);
+            return new List<Dictionary<string, object>>(results);
+        }
 
-            // -----------------------------------------------------------------------
-            // Test 16: SysGetGlobalCDNUrl
-            // -----------------------------------------------------------------------
-            void onTestGFV3GetGlobalCDNUrlCallback(string response)
+        // All succeed and come back in send order.
+        static void ExpectInOrder(BrainCloudS2S ctx, params string[] timeReads)
+        {
+            long last = 0;
+            foreach (var r in CallAll(ctx, timeReads))
             {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 17 - SysCopyGlobalFile
-                startTest("TestGFV3CopyGlobalFile");
-                //context.Authenticate();
-                context.GlobalFileV3.SysCopyGlobalFile(gfv3FileId, gfv3FileVersion, gfv3FolderTreeId, -1, "s2s_file_copy.txt", true, onTestGFV3CopyGlobalFileCallback);
+                ExpectOk(r);
+                long t = Convert.ToInt64(Data(r)["server_time"]);
+                Expect(t >= last, "responses out of order");
+                last = t;
             }
+        }
 
-            // -----------------------------------------------------------------------
-            // Test 17: SysCopyGlobalFile — copies uploaded file into test folder
-            // -----------------------------------------------------------------------
-            void onTestGFV3CopyGlobalFileCallback(string response)
+        static Dictionary<string, object> Parse(string json)
+        {
+            Expect(!string.IsNullOrEmpty(json), "empty response");
+            var d = JsonReader.Deserialize(json) as Dictionary<string, object>;
+            Expect(d != null, "response not a JSON object: " + json);
+            return d;
+        }
+
+        static Dictionary<string, object> Data(Dictionary<string, object> r) => (Dictionary<string, object>)r["data"];
+        static int Status(Dictionary<string, object> r) => r.ContainsKey("status") ? Convert.ToInt32(r["status"]) : 0;
+        static int Reason(Dictionary<string, object> r) => r.ContainsKey("reason_code") ? Convert.ToInt32(r["reason_code"]) : 0;
+
+        static void Expect(bool condition, string message)
+        {
+            if (!condition) throw new Exception(message);
+        }
+
+        static void ExpectOk(Dictionary<string, object> r) => Expect(Status(r) == 200, "status " + Status(r) + ": " + JsonWriter.Serialize(r));
+        static void ExpectFail(Dictionary<string, object> r) => Expect(Status(r) != 200, "expected a failure, got 200");
+
+        static void WithEnv(string name, string value, Action body)
+        {
+            string old = Environment.GetEnvironmentVariable(name);
+            Environment.SetEnvironmentVariable(name, value);
+            try { body(); }
+            finally { Environment.SetEnvironmentVariable(name, old); }
+        }
+
+        // Captures Console output for body; echo=false keeps opted-in secrets out of CI logs.
+        static void CaptureConsole(Action<StringWriter> body, bool echo = true)
+        {
+            var original = Console.Out;
+            var log = new StringWriter();
+            Console.SetOut(log);
+            try { body(log); }
+            finally
             {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 18 - SysMoveGlobalFile — move the original into the test folder
-                startTest("TestGFV3MoveGlobalFile");
-                //context.Authenticate();
-                context.GlobalFileV3.SysMoveGlobalFile(gfv3FileId, gfv3FileVersion, gfv3FolderTreeId, -1, "s2s_file_moved.txt", true, onTestGFV3MoveGlobalFileCallback);
+                Console.SetOut(original);
+                if (echo) Console.Write(log.ToString());
             }
+        }
 
-            // -----------------------------------------------------------------------
-            // Test 18: SysMoveGlobalFile — moves uploaded file into test folder
-            // -----------------------------------------------------------------------
-            void onTestGFV3MoveGlobalFileCallback(string response)
+        static void LoadIds()
+        {
+            foreach (var line in File.ReadAllLines("ids.txt"))
             {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 19 - SysRenameFolder
-                startTest("TestGFV3RenameFolder");
-                //context.Authenticate();
-                context.GlobalFileV3.SysRenameFolder(gfv3FolderTreeId, -1, "s2s_test_folder_renamed", onTestGFV3RenameFolderCallback);
-            }
-
-            // -----------------------------------------------------------------------
-            // Test 19: SysRenameFolder
-            // -----------------------------------------------------------------------
-            void onTestGFV3RenameFolderCallback(string response)
-            {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 20 - SysDeleteGlobalFiles — delete all files in test folder
-                startTest("TestGFV3DeleteGlobalFiles");
-                //context.Authenticate();
-                context.GlobalFileV3.SysDeleteGlobalFiles(gfv3FolderTreeId, "s2s_test_folder/s2s_test_folder_renamed", -1, true, onTestGFV3DeleteGlobalFilesCallback);
-            }
-
-            // -----------------------------------------------------------------------
-            // Test 20: SysDeleteGlobalFiles — removes both copy and moved original
-            // -----------------------------------------------------------------------
-            void onTestGFV3DeleteGlobalFilesCallback(string response)
-            {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-                //context.Disconnect();
-
-                // Test 21 - SysDeleteFolder — cleanup the (now empty) test folder
-                startTest("TestGFV3DeleteFolder");
-                //context.Authenticate();
-                context.GlobalFileV3.SysDeleteFolder(gfv3FolderTreeId, "s2s_test_folder/s2s_test_folder_renamed", -1, true, onTestGFV3DeleteFolderCallback);
-            }
-
-            // -----------------------------------------------------------------------
-            // Test 21: SysDeleteFolder — final cleanup
-            // -----------------------------------------------------------------------
-            void onTestGFV3DeleteFolderCallback(string response)
-            {
-                checkIfFail(response);
-                Console.WriteLine("\n----- PASS -----");
-
-                // Test 22+ - RTT tests
-                startTest("TestRTT");
-                RTT_Test.RunTests(context,
-                    () => { Console.WriteLine("\nALL TESTS PASS!"); Environment.Exit(0); },
-                    testFail
-                );
+                if (line.StartsWith("s2sUrl=")) s2sUrl = line.Substring("s2sUrl=".Length).Trim();
+                else if (line.StartsWith("appId=")) appId = line.Substring("appId=".Length).Trim();
+                else if (line.StartsWith("serverSecret=")) serverSecret = line.Substring("serverSecret=".Length).Trim();
+                else if (line.StartsWith("serverName=")) serverName = line.Substring("serverName=".Length).Trim();
             }
         }
     }
