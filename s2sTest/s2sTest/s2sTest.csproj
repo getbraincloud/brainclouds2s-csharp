@@ -2,9 +2,15 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <!-- Build one runtime at a time: dotnet build -f net11.0 (or net8.0). -->
+    <TargetFrameworks>net8.0;net11.0</TargetFrameworks>
     <DefineConstants>DOT_NET</DefineConstants>
   </PropertyGroup>
+
+  <!-- macOS only negotiates TLS 1.3 through Network.framework (.NET 10+); ignored elsewhere. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.Net.Security.UseNetworkFramework" Value="true" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- Reference canonical s2s_src directly — no copy or symlink needed -->
